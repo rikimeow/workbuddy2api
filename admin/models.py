@@ -37,6 +37,8 @@ class Account(Base):
     cool_kind = Column(String(24), default="")       # hard_credit | soft_rate | error_threshold | not_found | account_fault | session_dead | waf | upstream_internal
     last_err_at = Column(DateTime, nullable=True)
     last_err_msg = Column(String(255), default="")
+    last_upstream_error = Column(Text, default="")
+    selection_priority = Column(Integer, nullable=True, default=None)
     last_picked_at = Column(DateTime, nullable=True)  # 最近一次被选中（仅观测；防撞号窗口已移入进程内存）
     # 熔断：连续失败达阈值后指数退避，封顶 breaker_cooldown_max。
     # 与 cool_until 是**或门**关系（任一未到期即不可选），生效的是更晚的那个。
@@ -45,7 +47,7 @@ class Account(Base):
     # 连续 12153「session dead」计数：达到阈值才禁用。
     # 一次就禁用等于误杀 —— 该错误在真实环境会被临时性触发（上游抖动/并发刷新）。
     session_dead_fails = Column(Integer, default=0)
-    # 连败降权（「不知道原因的失败」兜底：未知 4xx 与传输层抖动）：
+    # 连败降权（传输层抖动与上游内部故障）：
     # 带权威分类的错误各有自己的惩罚，不喂这个计数器，避免重复计罚。
     consecutive_fails = Column(Integer, default=0)
     degrade_until = Column(DateTime, nullable=True)
@@ -96,6 +98,8 @@ class AccountModelCooldown(Base):
     until = Column(DateTime, nullable=True)          # 冷却截止
     kind = Column(String(24), default="")            # model_daily | model_rate | model_queue | model_block
     reason = Column(String(255), default="")
+    upstream_error = Column(Text, default="")
+    reset_source = Column(String(24), default="")
     hits = Column(Integer, default=0)                # 命中次数（model_block 指数退避用）
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -113,7 +117,7 @@ class ApiKey(Base):
     key_full = Column(String(2048), default="")  # 完整密钥（仅管理后台查看用，base64 编码存储）
     credit_limit = Column(Float, default=0)  # 限额（credits）；unlimited=True 时忽略
     credit_used = Column(Float, default=0)
-    unlimited = Column(Integer, default=0)  # 0/1
+    unlimited = Column(Integer, default=1)  # New keys default to unlimited; existing limits are preserved.
     # 该 Key 并发上限：NULL=跟随全局 ADMIN_GATEWAY_MAX_CONCURRENT；0=不限；N=最多 N 路在途
     # 注意：这是准入层限制，与账号层 ADMIN_POOL_MAX_IN_FLIGHT（防单号雪崩）相互独立。
     max_concurrent = Column(Integer, nullable=True, default=None)
@@ -205,6 +209,7 @@ class UsageLog(Base):
     # 请求是否携带图片（多模态）。用于统计视觉请求占比；也让「含图请求被路由到
     # 不支持视觉的模型」这类问题能被事后查出来（上游元数据 supports_images）。
     has_image = Column(Integer, default=0)  # 0/1
+    diagnostic_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -222,6 +227,19 @@ class ModelConfig(Base):
     credits_raw = Column(String(120), default="")  # 原始 credits 字符串（如 "x0.05" / "x0.00 credits"）
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class GrowthPlanRecord(Base):
+    """成长巡检/手动领奖的逐账号持久记录，不存凭证或上游原始响应。"""
+    __tablename__ = "growth_plan_records"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, nullable=False, index=True)
+    source = Column(String(24), default="schedule")
+    action = Column(String(40), default="巡检")
+    ok = Column(Integer, default=1)
+    credit = Column(Integer, default=0)
+    result_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class SystemSetting(Base):
