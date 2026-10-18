@@ -137,6 +137,8 @@ def init_db() -> bool:
         _ensure_column("usage_logs", "ttfb_ms", "INT", "NULL")
         _ensure_column("usage_logs", "latency_ms", "INT", "NULL")
         _ensure_column("usage_logs", "error_kind", "VARCHAR(32)", "DEFAULT ''")
+        # 上游新增：调用详情诊断 JSON
+        _ensure_column("usage_logs", "diagnostic_json", "TEXT", "NULL")
         # 迁移：Jev 门限的影子观测字段
         _ensure_column("usage_logs", "gate_model", "VARCHAR(64)", "DEFAULT ''")
         _ensure_column("usage_logs", "gate_conf", "FLOAT", "NULL")
@@ -151,6 +153,10 @@ def init_db() -> bool:
         _ensure_column("accounts", "cool_kind", "VARCHAR(24)", "DEFAULT ''")
         _ensure_column("accounts", "last_err_at", "DATETIME", "NULL")
         _ensure_column("accounts", "last_err_msg", "VARCHAR(255)", "DEFAULT ''")
+        _ensure_column("accounts", "last_upstream_error", "TEXT", "NULL")
+        _ensure_column("accounts", "selection_priority", "INT", "NULL")
+        _ensure_column("account_model_cool", "upstream_error", "TEXT", "NULL")
+        _ensure_column("account_model_cool", "reset_source", "VARCHAR(24)", "DEFAULT ''")
         _ensure_column("accounts", "last_picked_at", "DATETIME", "NULL")
 
         # 迁移：加宽已存在但过窄的字符列（_ensure_column 只「缺则新增」，不会改宽度）。

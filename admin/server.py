@@ -25,6 +25,8 @@ from admin.security import (
 )
 from admin.gateway_limits import GatewayAdmissionMiddleware
 from admin.routers import releases
+from admin.routers import growth_center
+from admin.routers import benefits
 
 logger = logging.getLogger("admin.server")
 
@@ -107,9 +109,8 @@ async def _security_headers(request: Request, call_next):
 
 app.add_middleware(GatewayAdmissionMiddleware)
 
-if os.getenv("WORKBUDDY_ANDROID") == "1":
-    from admin.request_metrics import TimingMiddleware
-    app.add_middleware(TimingMiddleware)
+from admin.request_metrics import TimingMiddleware
+app.add_middleware(TimingMiddleware)
 
 
 @app.on_event("startup")
@@ -143,6 +144,8 @@ app.include_router(growth.router)
 # app_source / client_profile 依赖桌面端运行库，Android 打包时被排除（见
 # scripts/build_android.py 的 prepare()），故按上游同款条件注册：
 # Windows/桌面场景照常挂载，Android 场景跳过，避免 ImportError。
+app.include_router(growth_center.router)
+app.include_router(benefits.router)
 if os.getenv("WORKBUDDY_ANDROID") != "1":
     from admin.routers import app_source, client_profile
     app.include_router(client_profile.router)
