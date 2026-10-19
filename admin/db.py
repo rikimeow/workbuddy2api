@@ -2,6 +2,7 @@
 import logging
 import re
 import time
+import urllib.parse
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -53,6 +54,11 @@ def ensure_database():
     rest = url.split("://", 1)[1]
     user_pass, host_rest = rest.split("@", 1)
     user, pwd = (user_pass.split(":", 1) + [""])[:2] if ":" in user_pass else (user_pass, "")
+    # URL 的 userinfo 段是 percent-encoded 的（如 root@321! 写作 root%40321%21），
+    # 必须解码后再连库——否则带 %xx 的口令会被原样发给 MySQL，必然 1045。
+    # SQLAlchemy 的 create_engine 解码 URL，这里手工解析必须保持一致。
+    user = urllib.parse.unquote(user)
+    pwd = urllib.parse.unquote(pwd)
     host_port = host_rest.split("/", 1)[0]
     host = host_port.split(":")[0]
     port = int(host_port.split(":")[1]) if ":" in host_port else 3306
