@@ -34,6 +34,13 @@ from admin.security import check_quota, get_key_row
 from admin.pool import POOL
 from upstream_compat import normalize_tool_choice, cleanup_orphan_tool_calls, validate_tool_pairing
 
+try:
+    from upstream_compat import normalize_harness_body
+    _HARNESS_NORMALIZE_AVAILABLE = True
+except Exception:  # pragma: no cover - 降级分支
+    _HARNESS_NORMALIZE_AVAILABLE = False
+    normalize_harness_body = None
+
 HTTP_LIMITS = backend.HTTP_LIMITS
 
 
@@ -125,6 +132,41 @@ try:
 except Exception:  # pragma: no cover - 降级分支
     _DESENSITIZE_AVAILABLE = False
     desensitize_body = None
+
+def _normalize_harness_body(chat_body: dict) -> dict:
+    """第三方 harness（DSH / pi-ai / Codex）请求体兼容。
+
+    只做上游明确不接受的改写，**不动任何上游能接受的字段**：
+      1. role: developer → system（上游 role 白名单不含 developer，命中即 11128）
+      2. 孤儿 tool_call 清理
+      3. system/developer 身份声明与固定模板句式归一
+      4. harness 出厂 prompt 改写盾（HARNESS_SHIELD=0 可关）
+
+    与 `prepare_upstream_body()` 的区别：**不注入 thinking、不改 stream**，
+    避免覆盖端点已经算好的思考开关。`prompt_cache_key` / `metadata` 一律保留，
+    它们是 admin/pool.py 的会话粘性键。
+    """
+    if not _HARNESS_NORMALIZE_AVAILABLE:
+        return chat_body
+    try:
+        stats = normalize_harness_body(chat_body)
+        if stats.get("roles"):
+            _logger.info("[harness-compat] role developer -> system，改写 %d 条", stats["roles"])
+        if stats.get("identity"):
+            _logger.info("[harness-compat] 身份声明句式归一 %d 处", stats["identity"])
+        if stats.get("templates"):
+            _logger.info("[harness-compat] 固定模板归一 %d 处", stats["templates"])
+        if stats.get("shield"):
+            _logger.info("[harness-compat] harness 提示词改写 %d 段（shield）", stats["shield"])
+        if stats.get("orphans"):
+            _logger.warning("[harness-compat] 清理孤儿 tool_call %d 处 | diag=%s",
+                            stats["orphans"], _tool_diag(chat_body))
+        return chat_body
+    except Exception as e:
+        # 兼容层绝不阻断主流程：上游若真不认，会以它自己的错误码回给我们。
+        _logger.warning("[harness-compat] 归一失败，按原样发送：%s", e)
+        return chat_body
+
 
 def _cleanup_orphan_tools(chat_body: dict) -> int:
     """删除配不成对的 tool_calls / role:tool，防止上游 11148。
@@ -2599,9 +2641,12 @@ async def chat_completions(
     # 先按原始 body 取会话键，再脱敏 —— 零宽字符不应改变会话身份。
     sticky_key = pool.session_key_for(body)
     session_hdr = _session_headers(body, "")
+    # 所有客户端共用的内容兼容：role developer → system、身份/固定模板归一、
+    # 清孤儿 tool_call；保留上游接受的归因字段与会话粘性键。
+    # **必须在脱敏之前**：脱敏只改 content 文本，改不了 role 字段值。
+    _normalize_harness_body(body)
     # 与 /v1/messages 同一套 harness 脱敏：OpenAI 反代不过这道过滤，
     # system/tools 里的合规声明词会被上游内容审核整条拒掉（11128）。
-    _cleanup_orphan_tools(body)
     body = _desensitize_chat_body(body)
 
     async def _stream(aggregate: bool = False):
@@ -3111,8 +3156,10 @@ async def responses_proxy(
     # 先按原始 chat_body 取会话键，再脱敏 —— 零宽字符不应改变会话身份。
     sticky_key = pool.session_key_for(chat_body)
     session_hdr = _session_headers(chat_body, "")
+    # 第三方 harness 兼容：Responses 入口同样可能带 role: developer
+    # （Codex 用它承载 system 级指令），不归一就会被上游 11128 整条拒掉。
+    _normalize_harness_body(chat_body)
     # 与 /v1/messages 同一套 harness 脱敏（OpenAI Responses 也要过这道过滤）。
-    _cleanup_orphan_tools(chat_body)
     chat_body = _desensitize_chat_body(chat_body)
 
     if not client_wants_stream:
@@ -3553,7 +3600,7 @@ async def anthropic_messages(
     try:
         chat_body = anthropic_request_to_chat(payload)
         normalize_tool_choice(chat_body)
-        _cleanup_orphan_tools(chat_body)
+        _normalize_harness_body(chat_body)
     except Exception as e:
         return JSONResponse(status_code=400,
                             content={"error": {"message": f"请求转换失败：{e}", "type": "invalid_request"}})
