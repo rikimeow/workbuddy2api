@@ -1,5 +1,6 @@
 """Bounded timings and upstream error messages; no headers or request bodies."""
 from collections import deque
+import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -102,7 +103,7 @@ def usage_evidence(error_kind):
         fields = ('id', 'path', 'started_at', 'status', 'gateway_result_status', 'gateway_error', 'upstream_status', 'upstream_error',
                   'network_error', 'network_errors', 'connection_recoveries', 'last_account_id',
                   'last_model', 'account_policy_events', 'upstream_attempts', 'first_delta_ms',
-                  'stages')
+                  'stages', 'request_bytes', 'upstream_uploads')
         evidence = {key: record[key] for key in fields if key in record}
         evidence['error_kind'] = error_kind
         evidence['elapsed_ms'] = round((time.perf_counter()-record['_perf_start'])*1000, 1)
@@ -214,7 +215,7 @@ def mark_upstream_error(kind, status=None):
     allowed = {'hard_credit', 'soft_rate', 'model_rate', 'model_block', 'account_fault',
                'session_dead', 'waf', 'server', 'not_found', 'transport', 'client',
                'no_account', 'success', 'unknown', 'model_queue', 'retry_exhausted',
-               'upstream_internal', 'model_behavior'}
+               'upstream_internal', 'model_behavior', 'upstream_auth_anomaly'}
     if record is not None:
         with _lock:
             record['upstream_error'] = kind if kind in allowed else 'unknown'
@@ -261,6 +262,86 @@ def set_phase(name):
             record['phase'] = name
 
 
+def activity_snapshot(paths, key_ids=None, limit=100):
+    """Copy only bounded display fields; leave diagnostic histories untouched."""
+    fields = ('id', 'key_id', 'path', 'requested_model', 'started_at', 'status',
+              'outcome', 'phase', 'request_error', 'network_error', 'upstream_error',
+              'upstream_attempts', 'last_account_id', 'client_ip')
+    def visible(record):
+        return (record.get('key_id') and record.get('path') in paths
+                and (key_ids is None or record['key_id'] in key_ids))
+    def copy(record):
+        result = {key: record.get(key) for key in fields}
+        result['elapsed_ms'] = record['total_ms'] if record['total_ms'] is not None else round((time.perf_counter()-record['_perf_start'])*1000, 1)
+        return result
+    with _lock:
+        active = [record for record in _active.values() if visible(record)]
+        return {'active_count': len(active), 'active': [copy(r) for r in active[:limit]],
+                'recent': [copy(r) for r in reversed(_recent) if visible(r)][:limit]}
+
+
+def key_ip_snapshot(key_ids=None):
+    """Copy only per-key/IP counts, start times and in-flight models."""
+    wanted = set(key_ids) if key_ids is not None else None
+    grouped = {}
+    with _lock:
+        for record in _active.values():
+            key_id = record.get('key_id')
+            ip = record.get('client_ip')
+            if (not isinstance(key_id, int) or key_id <= 0
+                    or (wanted is not None and key_id not in wanted)
+                    or not ip or ip == 'unknown'):
+                continue
+            summary = grouped.setdefault(key_id, {
+                'active_requests': 0, 'active_ips': 0, 'ips': {},
+            })
+            item = summary['ips'].setdefault(ip, {
+                'active_requests': 0, 'first_started_at': None,
+                'last_started_at': None, 'models': {},
+            })
+            started = record.get('started_at')
+            item['active_requests'] += 1
+            summary['active_requests'] += 1
+            model = record.get('requested_model') or record.get('last_model')
+            if model:
+                item['models'][model] = item['models'].get(model, 0) + 1
+            if started and (item['first_started_at'] is None or started < item['first_started_at']):
+                item['first_started_at'] = started
+            if started and (item['last_started_at'] is None or started > item['last_started_at']):
+                item['last_started_at'] = started
+        for summary in grouped.values():
+            summary['active_ips'] = len(summary['ips'])
+    return grouped
+
+
+def activity_live_signature(paths, limit=100):
+    """In-memory only: has anything worth re-rendering changed?
+
+    The SSE stream uses this to decide **whether to touch the database at all**.
+    A cheap "no" here keeps an idle panel at zero queries instead of one per
+    second. Deliberately excludes the running clock (`elapsed_ms`) — otherwise
+    every in-flight second would look like a change; the browser recomputes
+    elapsed time locally between frames.
+    """
+    parts = []
+    with _lock:
+        for record in _active.values():
+            if not (record.get('key_id') and record.get('path') in paths):
+                continue
+            parts.append('%s/%s/%s/%s' % (record.get('id'), record.get('phase'),
+                                       record.get('status'), record.get('last_account_id')))
+            if len(parts) >= limit:
+                break
+        recent = []
+        for record in reversed(_recent):
+            if not (record.get('key_id') and record.get('path') in paths):
+                continue
+            recent.append('%s/%s' % (record.get('id'), record.get('outcome')))
+            if len(recent) >= limit:
+                break
+    return '|'.join(sorted(parts)) + '#' + '|'.join(recent)
+
+
 def snapshot():
     def copy(record):
         result = {key: value for key, value in record.items() if not key.startswith('_')}
@@ -280,15 +361,29 @@ def snapshot():
 
 
 class TimingMiddleware:
-    def __init__(self, app):
+    def __init__(self, app, persist=False):
         self.app = app
+        self.persist = persist
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http' or not scope.get('path', '').startswith('/v1/'):
+        if (scope['type'] != 'http' or not scope.get('path', '').startswith('/v1/')
+                or scope.get('path', '').rstrip('/') == '/v1/audio/transcriptions'):
             return await self.app(scope, receive, send)
         start = time.perf_counter()
-        record = {'id': uuid.uuid4().hex[:10], 'path': scope['path'],
+        # Keep live IPs consistent with usage logging and IP blocking.
+        try:
+            from starlette.requests import Request
+            from admin.client_ip import request_ip
+            request = Request(scope)
+            client_ip = request_ip(request)
+            user_agent = request.headers.get('user-agent', '').strip()[:512]
+        except Exception:
+            client_ip = 'unknown'
+            user_agent = ''
+        record = {'id': uuid.uuid4().hex, 'path': scope['path'],
                   'method': scope.get('method', ''),
+                  'client_ip': client_ip,
+                  'user_agent': user_agent,
                   'started_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                   'status': None, 'headers_ms': None, 'first_body_ms': None, 'total_ms': None,
                   'first_delta_ms': None, 'request_bytes': 0, 'response_bytes': 0,
@@ -317,7 +412,10 @@ class TimingMiddleware:
                 record['request_bytes'] += len(message.get('body', b''))
                 record['upload_complete'] = not message.get('more_body', False)
             elif message['type'] == 'http.disconnect':
-                record['outcome'] = 'disconnected'
+                # ASGI may report closure after the final frame; that is a
+                # normal lifecycle event, not a failed response.
+                if not (record['response_complete'] or record['terminal_sent']):
+                    record['outcome'] = 'disconnected'
             return message
         async def timed_send(message):
             elapsed = round((time.perf_counter()-start)*1000, 1)
@@ -344,17 +442,23 @@ class TimingMiddleware:
                 add_stage('client_send_wait', (time.perf_counter()-began)*1000)
         try:
             await self.app(scope, timed_receive, timed_send)
-        except BaseException:
+        except BaseException as error:
+            if not record.get('request_error'):
+                record['request_error'] = 'request_cancelled' if isinstance(error, asyncio.CancelledError) else 'gateway_exception'
             if record['outcome'] == 'active':
                 record['outcome'] = 'interrupted'
             raise
         finally:
+            from admin.request_payload import release
+            release(record)
             record['total_ms'] = round((time.perf_counter()-start)*1000, 1)
-            if record['request_error'] == 'client_disconnected':
+            if record['request_error'] == 'client_disconnected' and not record['upload_complete']:
                 record['outcome'] = 'disconnected'
-            elif record['stream_error'] or (record['status'] or 0) >= 400:
+            elif (record['stream_error'] or (record['status'] or 0) >= 400
+                  or record.get('upstream_error') not in (None, 'success')):
                 record['outcome'] = 'http_error'
-            elif record['terminal_sent'] or (record['response_complete'] and not record['streaming']):
+            elif record['terminal_sent'] or (record['response_complete'] and
+                    (not record['streaming'] or record.get('upstream_error') == 'success')):
                 record['outcome'] = 'completed'
             elif record['streaming'] and record['response_complete']:
                 record['outcome'] = 'interrupted'
@@ -365,4 +469,10 @@ class TimingMiddleware:
                     record.update(record.pop('_runtime_health').since(start))
                 _active.pop(record['id'], None)
                 _recent.append(record)
-            current.reset(token)
+            try:
+                if self.persist and record.get('key_id'):
+                    from admin.gateway_limits import _finish_thread
+                    from admin.request_audit import save
+                    await _finish_thread(save, record)
+            finally:
+                current.reset(token)

@@ -49,7 +49,10 @@ def mobile_html(html: str) -> str:
     html = re.sub(r'^.*if \(name === "(?:client|settings)"\).*\n', '', html, flags=re.M)
     html = re.sub(r'<button\b[^>]*data-tab="settings".*?</button>', '', html, flags=re.S)
     html = html.replace('登录新账号，或从本机与备份中恢复已有账号。', '手机号登录或浏览器授权，账号保存在这台手机。')
-    html = html.replace('也可选择本地 .info 文件。', '也可选择本地 .info 文件。新版 Windows 加密凭证请先在电脑账号管理页导出“系统明文备份”后再导入，或使用手机号授权登录。')
+    html = html.replace('新版加密、旧版明文及 .info.bak-时间戳备份', '旧版明文及 .info.bak-时间戳备份')
+    credential_note = '<p class="text-xs text-slate-500 mb-2">新版 Windows 加密凭证请先在电脑账号管理页导出“系统明文备份”后再导入，或使用手机号授权登录。</p>'
+    for marker in ('<input id="upFile"', '<textarea id="reauthJson"'):
+        html = html.replace(marker, credential_note + marker)
     html = html.replace('<link rel="stylesheet" href="/static/desktop.css" />',
                         '<link rel="stylesheet" href="/static/desktop.css" /><link rel="stylesheet" href="/static/mobile.css" />')
     html = html.replace('</body>', '<script src="/static/mobile.js"></script><script src="/static/mobile_settings.js"></script>\n</body>')
@@ -67,24 +70,25 @@ def prepare() -> None:
     staging.mkdir(parents=True)
     for path in (ROOT / "admin").rglob("*.py"):
         relative = path.relative_to(ROOT)
-        if path.name in ("app_source.py",) or relative == Path("admin/routers/client_profile.py"):
+        if path.name in ("app_source.py",):
             continue
         target = staging / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
     for name in ("upstream_compat.py", "anthropic_adapter.py", "responses_adapter.py",
-                 "responses_projection.py", "desensitize.py", "wb_install.py", "converter.py"):
+                 "responses_projection.py", "desensitize.py", "repository_instructions.py", "wb_install.py", "converter.py", "model_metadata.py"):
         shutil.copy2(ROOT / name, staging / name)
     (staging / "desktop/assets").mkdir(parents=True)
     for name in ("__init__.py", "common.py", "runtime.py", "updates.py"):
         shutil.copy2(ROOT / "desktop" / name, staging / "desktop" / name)
     shutil.copy2(ROOT / "desktop/assets/app.svg", staging / "desktop/assets/app.svg")
     metadata = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))
-    metadata["asset"] = "WorkBuddy2API-{version}-android-arm64.apk"
+    metadata["asset"] = "wb2api-{version}-android-arm64.apk"
     (staging / "desktop/version.json").write_text(json.dumps(metadata), encoding="utf-8")
     shutil.copytree(ROOT / "admin/static", staging / "admin/static")
+    shutil.copytree(ROOT / "admin/console", staging / "admin/console")
     shutil.copytree(ROOT / "admin/data", staging / "admin/data")
-    index = staging / "admin/static/index.html"
+    index = staging / "admin/console/index.html"
     index.write_text(mobile_html(index.read_text(encoding="utf-8")), encoding="utf-8")
     for name in ("mobile.js", "mobile.css", "mobile_settings.js"):
         shutil.copy2(ROOT / "android/web" / name, staging / "admin/static" / name)
@@ -133,7 +137,7 @@ def main() -> None:
         subprocess.run([keytool, "-genkeypair", "-keystore", str(keystore), "-storetype", "JKS",
                         "-storepass:env", "WB_ANDROID_STORE_PASSWORD", "-keypass:env", "WB_ANDROID_KEY_PASSWORD",
                         "-alias", "workbuddy2api", "-keyalg", "RSA", "-keysize", "3072",
-                        "-validity", "10000", "-dname", "CN=WorkBuddy2API Android"], env=env, check=True)
+                        "-validity", "10000", "-dname", "CN=wb2api Android"], env=env, check=True)
     tasks = ["assembleRelease", "lintRelease"]
     if args.with_debug:
         tasks.append("assembleDebug")
@@ -141,7 +145,7 @@ def main() -> None:
     version = json.loads((ROOT / "desktop/version.json").read_text(encoding="utf-8"))["version"]
     output = ROOT / "dist/android"
     output.mkdir(parents=True, exist_ok=True)
-    target = output / f"WorkBuddy2API-{version}-android-arm64.apk"
+    target = output / f"wb2api-{version}-android-arm64.apk"
     shutil.copy2(ROOT / "android/app/build/outputs/apk/release/app-release.apk", target)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     target.with_suffix(".apk.sha256").write_text(f"{digest}  {target.name}\n", encoding="ascii")

@@ -187,7 +187,9 @@ def _normalize_one(m: dict) -> dict:
         "supports_efforts": efforts,
         "default_effort": default_effort if default_effort in efforts else "",
         "credits": m.get("credits"),
-        "description": m.get("descriptionZh") or m.get("descriptionEn"),
+        "description": m.get("descriptionZh") or m.get("descriptionEn") or m.get("description"),
+        "promotions": m.get("promotions") or [],
+        "tier": m.get("tier"),
         "tags": m.get("tags") or [],
         "vendor": m.get("vendor"),
         "temperature": m.get("temperature"),
@@ -727,6 +729,14 @@ _PROMPT_TEMPLATE_REWRITES = (
 
 # 上游内容审核对若干客户端模板句做**逐字精确匹配**拦截（不是语义审核），
 # 因此改一个词即可绕过。
+# 固定模板兼容规则按内容匹配，所有客户端共用，不依赖 UA、模型或脱敏开关。
+# 只删除触发误判的注释短语，不依赖分支标签、分支名或客户端。
+_PROMPT_TEMPLATE_REWRITES = (
+    (" (you will usually use this for PRs)", ""),
+    ("(you will usually use this for PRs)", ""),
+    ("you will usually use this for PRs", ""),
+)
+
 SANITIZE_FEATURES = (
     "x-anthropic-billing-header",
     "cc_entrypoint=",
@@ -768,6 +778,11 @@ def has_fingerprint(text: str) -> bool:
 
 def sanitize_text(text: str) -> str:
     """对单段文本做指纹脱敏。无命中时原样返回（零改写）。"""
+    rewritten = rewrite_non_repository_text(text, _sanitize_non_repository_text)
+    return rewritten.strip() if rewritten != text else text
+
+
+def _sanitize_non_repository_text(text: str) -> str:
     if not has_fingerprint(text):
         return text
     for src, dst in SANITIZE_REWRITES:
@@ -1111,7 +1126,7 @@ class StreamCommitBuffer:
 
 
 # ---------------------------------------------------------------------------
-# 10.5 第三方 harness 兼容（DeepSeek Harness / pi-ai / Codex 等）
+# 10. 第三方 harness 兼容（DeepSeek Harness / pi-ai / Codex 等）
 # ---------------------------------------------------------------------------
 #
 # 逐项实测的已知触发条件（上游规则可能随时间变化）：
