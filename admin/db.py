@@ -119,6 +119,9 @@ def init_db() -> bool:
         from admin import models  # noqa: F401  确保模型已注册
 
         Base.metadata.create_all(bind=engine)
+        _ensure_column("request_audits", "account_id", "INT", "NULL")
+        _ensure_column("request_audits", "client_ip", "VARCHAR(64)", "DEFAULT ''")
+        _ensure_column("request_audits", "user_agent", "VARCHAR(512)", "DEFAULT ''")
 
         # 迁移：给 api_keys 表加 key_full 列（若不存在）
         _ensure_column("api_keys", "key_full", "VARCHAR(2048)", "DEFAULT ''")
@@ -126,9 +129,14 @@ def init_db() -> bool:
         # 迁移：给 model_configs 表补齐倍率相关列（旧实例可能缺）
         _ensure_column("model_configs", "credit_multiplier", "FLOAT", "DEFAULT 0")
         _ensure_column("model_configs", "credits_raw", "VARCHAR(120)", "DEFAULT ''")
+        _ensure_column("model_configs", "description", "TEXT", "")
+        _ensure_column("model_configs", "upstream_metadata", "TEXT", "")
 
         # 迁移：给 schedules 表加 stop_after 列（daily_checkin 任务的「停止领取时间」）
         _ensure_column("schedules", "stop_after", "DATETIME", "NULL")
+        # Older MySQL versions reject defaults on TEXT. Existing rows may be
+        # NULL; schedule timing treats NULL and an empty config identically.
+        _ensure_column("schedules", "timing_config", "TEXT", "NULL")
 
         # 迁移：给 usage_logs 表加详细用量与真实客户端 IP 列
         _ensure_column("usage_logs", "prompt_tokens", "INT", "NULL")
@@ -197,6 +205,7 @@ def init_db() -> bool:
         _ensure_column("api_keys", "account_id", "INT", "NULL")
         # 迁移：api_keys 加 max_concurrent（NULL=全局；0=不限；N=N 路并发）
         _ensure_column("api_keys", "max_concurrent", "INT", "NULL")
+        _ensure_column("api_keys", "rate_per_minute", "INT", "NULL")
         # Ownership must have a database constraint, including concurrent creates.
         next(i for i in models.ApiKey.__table__.indexes
              if i.name == "ux_api_keys_account").create(bind=engine, checkfirst=True)
@@ -215,6 +224,8 @@ def init_db() -> bool:
         _ensure_index("usage_logs", "ix_usage_logs_key_created", ("api_key_id", "created_at"))
         _ensure_index("usage_logs", "ix_usage_logs_model_created", ("model", "created_at"))
         _ensure_index("usage_logs", "ix_usage_logs_error_created", ("error_kind", "created_at"))
+        _ensure_index("usage_logs", "ix_usage_logs_ip_created", ("client_ip", "created_at"))
+        _ensure_index("request_audits", "ix_request_audit_ip_started", ("client_ip", "started_at"))
         _ensure_index("accounts", "ix_accounts_status", ("status",))
         _ensure_index("accounts", "ix_accounts_uid", ("uid",))
         _ensure_index("account_model_cool", "ix_account_model_cool_model_until", ("model", "until"))

@@ -34,6 +34,8 @@ router = APIRouter(prefix="/api/growth", tags=["growth"],
 
 #: 任务定义缓存 {"tasks": [...], "synced_at": iso}
 _task_cache: dict = {}
+_task_cache_at = 0.0
+_TASK_CACHE_TTL = 60.0
 
 #: 单账号任务列表的短缓存（秒）。
 #: 上游拉一次任务列表实测 1~3.3 秒，而前端「执行完 / 领奖完」都会立刻再拉一次；
@@ -121,11 +123,31 @@ def _pick_free_model(db: Session) -> str:
     return row.model_id if row else "hy3"
 
 
+def _pick_candidates(db: Session) -> list[Account]:
+    """拉取任务定义的候选账号：健康号优先，按 id 稳定排序。
+
+    原来 `_pick_account` 永远返回 id 最小的 active 号 —— 那个号一旦 401
+    （登录态死了但还没被禁用），任务列表就永远拉不到，也不会换号
+    （线上实测：#4 长期霸占首选位，面板一直报 502）。这里改成：
+      1. 先过滤掉「已确证登录态失效 / 冷却中」的号；
+      2. 全都不健康时退回全部 active 兜底（总比直接 400 好）；
+    拉取侧（growth_tasks）再按顺序逐个尝试，一个失败自动换下一个。
+    """
+    from admin.routers.proxy import _looks_login_dead
+    rows = (db.query(Account)
+            .filter(Account.status == "active")
+            .order_by(Account.id.asc()).all())
+    now = datetime.utcnow()
+    healthy = [a for a in rows if not _looks_login_dead(a, now)
+               and not any(getattr(a, f) is not None and getattr(a, f) > now
+                           for f in ("cool_until", "breaker_until", "degrade_until"))]
+    return healthy or list(rows)
+
+
 def _pick_account(db: Session) -> Account | None:
     """挑一个可用账号（仅用于拉取任务定义，不写任何东西）。"""
-    return (db.query(Account)
-            .filter(Account.status == "active")
-            .order_by(Account.id.asc()).first())
+    candidates = _pick_candidates(db)
+    return candidates[0] if candidates else None
 
 
 def _classify_all(tasks: list[dict]) -> list[dict]:
@@ -153,25 +175,42 @@ def growth_tasks(refresh: bool = False, db: Session = Depends(get_db)):
 
     任务定义对所有账号一致，所以随便用一个可用登录态拉取即可。
     """
-    if _task_cache.get("tasks") and not refresh:
+    global _task_cache_at
+    if (_task_cache.get("tasks") and not refresh
+            and time.monotonic() - _task_cache_at < _TASK_CACHE_TTL):
         cached = dict(_task_cache)
         cached["cached"] = True
         return cached
 
-    acc = _pick_account(db)
+    acc = None
+    raw = None
+    last_error: Exception | None = None
+    for candidate in _pick_candidates(db):
+        acc = candidate
+        try:
+            with backend.AccountSession(acc.auth_json) as s:
+                raw = s.growth_tasks()
+            last_error = None
+            break
+        except Exception as e:
+            # 这个号拉不动（典型是 401 登录态失效）→ 记录状态机后换下一个。
+            # 不换号的话任务列表会永远卡在同一个死号上（线上实测过）。
+            last_error = e
+            try:
+                from admin import maintenance
+                maintenance.note_failure(db, acc, e)
+                db.commit()
+            except Exception:
+                db.rollback()
     if not acc:
         raise HTTPException(400, "没有可用账号，无法拉取任务列表")
-
-    try:
-        with backend.AccountSession(acc.auth_json) as s:
-            raw = s.growth_tasks()
-    except Exception as e:
-        # 拉取失败时退回旧缓存，避免面板整体不可用
+    if raw is None:
+        # 所有候选都失败 → 退回旧缓存，避免面板整体不可用
         if _task_cache.get("tasks"):
             stale = dict(_task_cache)
-            stale.update({"cached": True, "stale": True, "error": str(e)})
+            stale.update({"cached": True, "stale": True, "error": str(last_error)})
             return stale
-        raise HTTPException(502, f"拉取任务列表失败: {e}")
+        raise HTTPException(502, f"拉取任务列表失败: {last_error}")
 
     _task_cache.clear()
     _task_cache.update({
@@ -180,6 +219,7 @@ def growth_tasks(refresh: bool = False, db: Session = Depends(get_db)):
         "source_account_id": acc.id,
         "cached": False,
     })
+    _task_cache_at = time.monotonic()
     return dict(_task_cache)
 
 
@@ -315,7 +355,7 @@ def run_accounts(account_ids: list[int], task_codes: list[str] | None,
                         if growth_plans.classify(t).get("actionable")
                         and t.get("accept_status") not in ("claimed", "completed")
                     ]))
-                    accept_codes = [c for c in wanted if growth_plans.plan_for(c).actionable
+                    accept_codes = [c for c in wanted if growth_plans.classify(by_code.get(c, {})).get("actionable")
                                     and by_code.get(c, {}).get("accept_status") == "not_accepted"]
                     accepted = s.growth_accept(accept_codes) if accept_codes else {}
                     if accept_codes:
@@ -338,7 +378,7 @@ def run_accounts(account_ids: list[int], task_codes: list[str] | None,
                     attempted = []
                     for code in wanted:
                         info = by_code.get(code) or {}
-                        plan = growth_plans.plan_for(code)
+                        plan = growth_plans.plan_for(code, info)
                         item = {"task_code": code, "title": info.get("title") or code,
                                 "level": plan.level}
                         if info.get("accept_status") == "claimed":
@@ -349,7 +389,7 @@ def run_accounts(account_ids: list[int], task_codes: list[str] | None,
                             item.update(ok=True, status="completed", skipped="已完成，等待领奖")
                             report(item)
                             continue
-                        if not plan.actionable or not info:
+                        if not growth_plans.classify(info).get("actionable") or not info:
                             item.update(ok=True, skipped=plan.reason or "任务不可自动执行")
                             report(item)
                             continue
@@ -388,7 +428,9 @@ def run_accounts(account_ids: list[int], task_codes: list[str] | None,
                                 fn = getattr(s, plan.firer, None) if plan.firer else None
                                 if plan.firer and fn is None:
                                     raise RuntimeError(f"缺少触发方法 {plan.firer}")
-                                r = fn() if fn else s.growth_fire_event(plan.event_codes, model=plan.model or model)
+                                r = fn(**plan.firer_kwargs) if fn else s.growth_fire_event(plan.event_codes, model=plan.model or model)
+                                if r.get("expert_id"):
+                                    item.update(expert_id=r["expert_id"], expert_name=r.get("expert_name", ""))
                                 if not r.get("ok"):
                                     item["last_error"] = r.get("msg") or "触发失败"
                                     break  # Do not repeat a timed-out event ten times.

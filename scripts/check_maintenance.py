@@ -175,7 +175,7 @@ class Checks(unittest.TestCase):
 
     def test_update_release_without_client_assets(self):
         self.assertEqual(self.client.get("/api/maintenance/update").status_code,401)
-        fake=Mock();fake.check.return_value={"releases":[{"tag":"v9.0.0","name":"next","url":"https://github.com/xiaofan6ya/workbuddy2api/releases/tag/v9.0.0"},{"tag":"invalid"},{"tag":"v99.0.0rc1"}],"error":""}
+        fake=Mock();fake.check.return_value={"releases":[{"tag":"v9.0.0","name":"next","url":"https://github.com/xiaofan6ya/wb2api/releases/tag/v9.0.0"},{"tag":"invalid"},{"tag":"v99.0.0rc1"}],"error":""}
         with patch.object(maintenance,"service",return_value=fake):
             data=self.client.get("/api/maintenance/update",headers=self.headers).json()
         self.assertEqual(data["latest"]["tag"],"v9.0.0")
@@ -188,7 +188,9 @@ class Checks(unittest.TestCase):
         from admin.server import app as server
         client=TestClient(server)
         self.addCleanup(client.close)
-        self.assertIn("javascript",client.get("/static/review-improvements.js").headers["content-type"])
+        # 控制台 JS 已迁到 admin/console/，由需会话的 /admin/assets/ 提供；
+        # /static/ 下仍公开的脚本用它验证 JS 不被系统注册表改写成 text/plain。
+        self.assertIn("javascript",client.get("/static/phone-session.js").headers["content-type"])
         self.assertEqual(client.get("/api/accounts").status_code,401)
         self.assertEqual(client.get("/api/accounts",headers=self.headers).status_code,200)
 
