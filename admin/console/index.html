@@ -2797,6 +2797,7 @@ function accRow(a) {
     [`injectAcc(${a.id})`, "fa-right-to-bracket", "text-violet-600", "注入本机客户端"],
     [`refreshAcc(${a.id})`, "fa-rotate", "text-indigo-600", "刷新余额与到期快照"],
     [`exportAcc(${a.id},'${esc(a.name||'')}')`, "fa-file-export", "text-sky-600", "导出登录态"],
+    [`toggleCheckinOnly(${a.id},${a.checkin_only ? "false" : "true"})`, a.checkin_only ? "fa-calendar-check" : "fa-calendar-plus", a.checkin_only ? "text-orange-600" : "text-slate-400", a.checkin_only ? "已开启「仅签到」：禁用不进号池，仍会签到+保活。点击关闭" : "开启「仅签到」：禁用后仍每天签到、刷新 token，但不接流量"],
     [`toggleAcc(${a.id},'${a.status==='active'?'disabled':'active'}')`, "fa-power-off", "text-slate-500", "启用/禁用"],
     [`delAcc(${a.id})`, "fa-trash", "text-red-500", "删除"],
   ];
@@ -2817,7 +2818,7 @@ function accRow(a) {
           ${a.resource_initialization && a.resource_initialization.status !== 'completed' ? `<small style="color:var(--fg-muted)" title="${esc((a.resource_initialization.errors || []).join('；'))}">${esc(({queued:'余额与模型初始化排队中',running:'正在初始化余额与模型',failed:'初始化未完成，可刷新余额或同步模型',invalid_credential:'账号凭证不完整，请重新导入或授权登录',unsupported_region:'国际版凭证无法访问当前国内接口，请更换国内版凭证',auth_required:'上游鉴权失败，请重新授权登录'})[a.resource_initialization.status] || '')}</small>` : ''}
       </div>
     </td>
-    <td class="col-status" data-label="状态">${badge(a.status)}${accountLimitBadge(a)}</td>
+    <td class="col-status" data-label="状态">${badge(a.status)}${a.checkin_only ? `<span class="badge" style="margin-left:4px;background:#fff7ed;color:#c2410c;border:1px solid #fed7aa" title="禁用不进号池，但仍每天签到 + 刷新 token">仅签到</span>` : ''}${accountLimitBadge(a)}</td>
     <td class="tnum text-right" data-label="总积分" style="color:var(--fg-muted)">${a.balance_total}</td>
     <td class="tnum text-right font-medium" data-label="剩余" style="color:${a.balance_remain>0?'var(--ok,#059669)':'var(--danger)'}">${a.balance_remain}</td>
     <td data-label="积分到期">${accExpiryCell(a)}${a.credits_collection ? `<small class="billing-state" data-tooltip="账单采集状态" data-tooltip-description="${esc((a.credits_collection.compatibility_fallback ? '兼容接口快照' : a.credits_collection.snapshot_preserved ? '保留上次完整快照' : '三路完整快照') + ' · ' + (a.credits_collection.failed_sources || []).join(' / ') + (a.credits_collection.remaining_difference == null ? '' : ' · 对账差值 ' + a.credits_collection.remaining_difference))}">${a.credits_collection.snapshot_preserved ? '采集不完整' : a.credits_collection.compatibility_fallback ? '兼容快照' : a.credits_collection.remaining_difference ? '账单有差异' : '三路已核对'}</small>` : ''}</td>
@@ -2985,6 +2986,7 @@ async function healthCheckAll() {
     '/api/accounts/health-check-batch', '账号池三项上游健康检查', _accData.length)));
 }
 async function toggleAcc(id,st){ await api("/api/accounts/"+id,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:st})}); loadAccounts(); }
+async function toggleCheckinOnly(id,on){ await api("/api/accounts/"+id,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({checkin_only:on})}); loadAccounts(); }
 async function delAcc(id){ if(!await uiConfirm({message:"确认删除该账号？", title:"删除账号"}))return; const r=await api("/api/accounts/"+id,{method:"DELETE"}); toast(r.ok?"已删除":"删除失败",r.ok?"ok":"err"); if(r.ok) loadAccounts(); }
 async function injectAcc(id){
   if(!await uiConfirm({kind:"warn", danger:false, title:"注入本机客户端",

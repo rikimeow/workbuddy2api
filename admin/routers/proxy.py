@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -1259,6 +1260,11 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.breaker_fails = 0
         acc.last_err_at = now
         acc.last_err_msg = (msg or "余额不足")[:255]
+        # 单号独占模式：主号余额耗尽后直接禁用，让下一次选号自动切到备用号。
+        # 其他策略保持原行为（只冷却、到期自动恢复），避免误伤多号轮转场景。
+        if routing_policy.selection_mode(db) == 'single':
+            acc.status = "disabled"
+            acc.last_err_msg = f"单号独占：积分耗尽已自动禁用（{acc.last_err_msg}）"[:255]
     elif kind == "soft_rate":
         # 有上游重置时间就精确对齐（绝不指数放大：那样会把全池推到封顶），
         # 没有才做有界指数退避。
@@ -1877,10 +1883,39 @@ async def _select_account_with_wait(db, **kwargs):
 
     try:
         request_metrics.set_phase('account_capacity_wait')
-        return await current_queue().run(kwargs.get('key_id'), select, timeout,
+        picked = await current_queue().run(kwargs.get('key_id'), select, timeout,
             scope=(kwargs.get('account_id'), kwargs.get('model'), frozenset(kwargs.get('exclude_ids') or ())))
     finally:
         request_metrics.add_stage('account_queue_wait', (time.monotonic() - started) * 1000)
+
+    # 换号重试路径（exclude_ids 非空）不加抖动：那时已经在失败退避里，
+    # 再叠一层随机延时只会放大用户等待。
+    if picked is not None and not kwargs.get('exclude_ids'):
+        await _jitter_before_upstream(db)
+    return picked
+
+
+async def _jitter_before_upstream(db) -> None:
+    """发送前随机抖动，把固定节奏变成区间内均匀随机。
+
+    目的：并发请求不再在**同一毫秒**一起发出（那是典型的机器特征），
+    而是摊进一个随机窗口。代价只是 TTFT 增加一个区间内的随机值。
+    区间由 `routing_policy.jitter_range_ms()` 决定，置 0/0 即关闭。
+    抖动失败绝不阻断请求（上游该拒还是会拒，本地延时不该成为故障点）。
+    """
+    try:
+        lo, hi = routing_policy.jitter_range_ms(db)
+    except Exception:
+        _logger.warning('[jitter] 读取抖动区间失败，本次不抖动', exc_info=True)
+        return
+    if hi <= 0:
+        return
+    delay_ms = lo if hi <= lo else random.randint(lo, hi)
+    if delay_ms <= 0:
+        return
+    request_metrics.set_phase('upstream_jitter')
+    request_metrics.add_stage('upstream_jitter', delay_ms)
+    await asyncio.sleep(delay_ms / 1000.0)
 
 
 async def _request_json(request):
@@ -2135,6 +2170,17 @@ def _select_account(db: Session, exclude_ids: set | None = None,
         rows = [a for a in rows if manual_priority(a) == priority]
 
     strategy = routing_policy.selection_mode(db)
+    load_key = lambda a: (POOL.inflight.count(a.uid or ''),
+                          a.last_used_at or datetime.min, a.id)
+    # 主号排序：余额最多优先，并列时在途最少、最久未用、id 最小。
+    # 只保留一个正向字段，其余用升序，故取负比 max() 更简洁（last_used_at 无法取负）。
+    primary_key = lambda a: (-int(a.balance_remain or 0), *load_key(a))
+
+    # 单号独占必须在**粘性之前**收敛候选集：否则 sticky 会把请求绑到备用号上，
+    # 直接 return 就绕过了 single（实测：两个 active 号时请求在两者间交替）。
+    if strategy == 'single' and rows:
+        rows = [min(rows, key=primary_key)]
+
     if strategy == 'throughput':
         # Read each load once: releases from other threads must not change the
         # minimum between ranking and filtering and leave an empty shortlist.
@@ -2161,8 +2207,6 @@ def _select_account(db: Session, exclude_ids: set | None = None,
     fresh = [a for a in candidates if POOL.recent.fresh(a.uid or '')]
     candidates = fresh or candidates
     POOL.recent.prune()
-    load_key = lambda a: (POOL.inflight.count(a.uid or ''),
-                          a.last_used_at or datetime.min, a.id)
     if strategy == 'throughput':
         acc = min(candidates, key=load_key) if free_model else min(
             candidates, key=lambda a: (pool.expiry_key(a, now), *load_key(a)))
@@ -2179,8 +2223,9 @@ def _select_account(db: Session, exclude_ids: set | None = None,
         ]
         picked = pool.weighted_pick(canon, now=now)
         acc = picked['acc'] if picked else None
-    elif strategy == 'remain':
-        acc = min(candidates, key=lambda a: (-int(a.balance_remain or 0), *load_key(a)))
+    elif strategy in ('remain', 'single'):
+        # single 的候选集已收缩为单个主号，与 remain 共用同一套排序。
+        acc = min(candidates, key=primary_key)
     else:  # oldest
         acc = min(candidates, key=lambda a: (a.created_at or datetime.min, *load_key(a)))
 

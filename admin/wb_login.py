@@ -767,8 +767,25 @@ def _fetch_credential(sess: PhoneLoginSession) -> dict:
     return data
 
 
+def _account_uid_from_token(token: dict) -> str:
+    """从 accessToken 的 JWT `sub` 取账号 uid，作为 `/v2/plugin/accounts` 不可用时的兜底。
+
+    实测本机全部账号的 `jwt.sub` 与 `account.uid` 完全一致（4/4），且符合 `_UID_RE`。
+    但这只是**同源兜底**：它证明不了令牌归属，所以拿到上游响应时仍以上游为准。
+    """
+    payload = _decode_jwt_payload(str(token.get("accessToken") or "")) or {}
+    sub = payload.get("sub")
+    if isinstance(sub, str) and sub and _UID_RE.match(sub):
+        return sub
+    return ""
+
+
 def _fetch_account(sess: PhoneLoginSession, credential: dict) -> dict:
-    """用刚拿到的 token 拉一次账号信息（拿 uid / 昵称 / 手机号用于落库与展示）。"""
+    """用刚拿到的 token 拉一次账号信息（拿 uid / 昵称 / 手机号用于落库与展示）。
+
+    上游返回 `code != 0` 时**不静默吞掉**：记下真实 code/msg，并用 JWT `sub`
+    兜底 uid。否则所有上游故障都会伪装成自检的「account.uid 缺失」，无从排查。
+    """
     token = credential["accessToken"]
     domain = credential.get("domain") or urllib.parse.urlparse(HOST).netloc
     r = sess.client.get(
@@ -782,10 +799,19 @@ def _fetch_account(sess: PhoneLoginSession, credential: dict) -> dict:
         }))
     obj = _upstream_json(r)
     if obj.get("code") != 0:
-        return {}
+        _logger.warning(
+            "wb_login: 取账号信息被上游拒绝 code=%s msg=%s http=%s",
+            obj.get("code"), str(obj.get("msg") or obj.get("errMessage") or "")[:120],
+            r.status_code)
+        fallback_uid = _account_uid_from_token(credential)
+        return {"uid": fallback_uid} if fallback_uid else {}
     data = obj.get("data") or {}
     accounts = data.get("accounts") or []
-    return accounts[0] if accounts else {}
+    if accounts:
+        return accounts[0]
+    _logger.warning("wb_login: 上游返回空账号列表（code=0），用 JWT sub 兜底 uid")
+    fallback_uid = _account_uid_from_token(credential)
+    return {"uid": fallback_uid} if fallback_uid else {}
 
 
 def verify_sms(sess: PhoneLoginSession, code: str) -> dict:
@@ -1234,8 +1260,21 @@ def build_credential_from_token(token: dict) -> tuple[str, dict]:
             if obj.get("code") == 0:
                 accts = ((obj.get("data") or {}).get("accounts")) or []
                 account = accts[0] if accts else {}
+                if not account:
+                    _logger.warning("wb_login: 上游返回空账号列表（code=0），用 JWT sub 兜底 uid")
+            else:
+                # 不静默吞掉：否则所有上游故障都伪装成自检的「account.uid 缺失」。
+                _logger.warning(
+                    "wb_login: 取账号信息被上游拒绝 code=%s msg=%s http=%s",
+                    obj.get("code"), str(obj.get("msg") or obj.get("errMessage") or "")[:120],
+                    r.status_code)
     except Exception as e:
         _logger.warning("wb_login: 取账号信息失败（继续用 token 里的信息）：%s", e)
+
+    if not account.get("uid"):
+        fallback_uid = _account_uid_from_token(token)
+        if fallback_uid:
+            account = {**account, "uid": fallback_uid}
 
     built = build_credential_json(token, account)
     check = validate_credential(built)

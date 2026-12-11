@@ -125,6 +125,11 @@ android/**/build/
 workbuddy_admin.db
 workbuddy_admin.db-shm
 workbuddy_admin.db-wal
+# 本机运行时数据库目录：含 token 明文与全部调用记录，绝不入库
+/data/
+*.db
+*.db-shm
+*.db-wal
 
 # Local credentials file
 登录密码.txt

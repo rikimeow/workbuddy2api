@@ -173,6 +173,8 @@ def init_db() -> bool:
         _ensure_column("account_model_cool", "upstream_error", "TEXT", "NULL")
         _ensure_column("account_model_cool", "reset_source", "VARCHAR(24)", "DEFAULT ''")
         _ensure_column("accounts", "last_picked_at", "DATETIME", "NULL")
+        # 禁用状态下仍参与签到/保活/成长任务的开关；号池选号不受影响。
+        _ensure_column("accounts", "checkin_only", "BOOLEAN", "DEFAULT 0")
 
         # 迁移：加宽已存在但过窄的字符列（_ensure_column 只「缺则新增」，不会改宽度）。
         # cool_kind 早期建成 VARCHAR(16)，而代码会写入 "upstream_internal"（17 字符）；

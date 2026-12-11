@@ -1,7 +1,7 @@
 """ORM 模型：账号、API Key、用量日志。"""
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Float, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, Index, Integer, String, Text
 
 from admin.db import Base
 
@@ -48,6 +48,10 @@ class Account(Base):
     # 连续 12153「session dead」计数：达到阈值才禁用。
     # 一次就禁用等于误杀 —— 该错误在真实环境会被临时性触发（上游抖动/并发刷新）。
     session_dead_fails = Column(Integer, default=0)
+    #: 禁用状态下仍然参与「只读类」定时任务（签到 / token 保活 / 成长任务），
+    #: 但**绝不参与号池选号**。用于「想让号保持活跃、又不想让它接流量」的账号。
+    #: 号池选号只看 status == "active"，与本字段无关。
+    checkin_only = Column(Boolean, default=False, nullable=False)
     # 连败降权（传输层抖动与上游内部故障）：
     # 带权威分类的错误各有自己的惩罚，不喂这个计数器，避免重复计罚。
     consecutive_fails = Column(Integer, default=0)

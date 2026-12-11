@@ -288,6 +288,22 @@ def _trusted_token_probe(sess) -> None:
     raise errors[0]
 
 
+def _maintenance_accounts(db):
+    """「只读类」定时任务的账号查询：active 账号 + 标记了 checkin_only 的禁用账号。
+
+    签到 / 保活 / 成长任务用这个；**号池选号不用**（那边只看 active）。
+    这样可以把号「停用但不失活」：不进号池接流量，仍每天签到、刷新 token，
+    避免长期闲置被上游吊销 refresh token。
+    """
+    from admin.models import Account
+    from sqlalchemy import or_
+
+    return (db.query(Account)
+            .filter(or_(Account.status == "active",
+                        (Account.status == "disabled") & (Account.checkin_only.is_(True))))
+            .order_by(Account.id.asc()))
+
+
 def run_keepalive_tokens(db) -> dict:
     """定时刷新所有活跃账号的 token，保持登录态存活（「保活」）。
 
@@ -334,8 +350,7 @@ def run_keepalive_tokens(db) -> dict:
     except (TypeError, ValueError):
         batch_started = 0
 
-    accounts = (db.query(Account).filter(Account.status == "active")
-                .order_by(Account.id.asc()).all())
+    accounts = _maintenance_accounts(db).all()
     if pending_ids and time.time() - batch_started < 20 * 3600:
         accounts = [a for a in accounts if a.id in pending_ids]
     else:
@@ -566,9 +581,7 @@ def run_growth_tasks() -> dict:
         except Exception:
             pass  # 刷新失败不阻断执行（可能只是网络抖动，用旧缓存继续）
 
-        accounts = (db.query(Account)
-                    .filter(Account.status == "active")
-                    .order_by(Account.id.asc()).all())
+        accounts = _maintenance_accounts(db).all()
         ids = [a.id for a in accounts]
         if not ids:
             return {"task": "run_growth_tasks", "ok": True, "accounts": 0,
@@ -714,8 +727,7 @@ def run_daily_checkin(db, schedule: "Schedule | None" = None) -> dict:
                     "skipped": "已超过停止领取时间，不再请求",
                     "stop_after": schedule.stop_after.isoformat()}
 
-    accounts = (db.query(Account).filter(Account.status == "active")
-                .order_by(Account.id.asc()).all())
+    accounts = _maintenance_accounts(db).all()
     if not accounts:
         return {"task": "daily_checkin", "ok": True, "total": 0,
                 "msg": "没有可用账号"}

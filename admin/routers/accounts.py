@@ -506,6 +506,7 @@ def list_accounts(_: bool = Depends(require_admin), db: Session = Depends(get_db
             "enterprise_id": a.enterprise_id,
             "domain": a.domain,
             "status": a.status,
+            "checkin_only": bool(a.checkin_only),
             "max_in_flight": a.max_in_flight,
             "bound_key_id": owners[a.id].id if owners.get(a.id) else None,
             "bound_key_name": owners[a.id].name if owners.get(a.id) else "",
@@ -1698,6 +1699,9 @@ def patch_account(
         acc.status = body["status"]
         if acc.status == 'disabled' and acc.cool_kind == 'session_dead':
             acc.cool_kind = 'manual_disabled'
+    if "checkin_only" in body:
+        # 只改「是否参与签到/保活」，不动 status —— 是否接流量始终由 status 单独决定。
+        acc.checkin_only = bool(body["checkin_only"])
     db.commit()
     return {"id": acc.id, "ok": True}
 
